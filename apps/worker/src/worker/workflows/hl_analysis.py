@@ -26,6 +26,8 @@ from email.utils import parsedate_to_datetime
 from typing import Any
 from xml.etree import ElementTree as ET
 
+from worker.workflows import hl_regime
+
 # -------------------------------------------------------------------------- 
 # Constants
 # --------------------------------------------------------------------------
@@ -980,6 +982,7 @@ SEED_VERSION = 1
 SEED_ACTIONS = (
     "open", "close", "stop", "target", "liquidated",
     "ladder-stop", "ladder-be-lock", "ladder-trailing-stop",
+    "regime-exit",
 )
 
 
@@ -1159,6 +1162,7 @@ def _seed_trade_row(raw: Any, index: int) -> dict[str, Any]:
         "fee": fee,
         "at": _seed_iso(raw.get("at"), f"{where}.at"),
         "reason": str(raw.get("reason") or "")[:300],
+        **({"regime": str(raw["regime"])[:40]} if raw.get("regime") else {}),
         **({"lessons": lessons} if lessons else {}),
     }
 
@@ -1480,6 +1484,11 @@ def open_position(
     ladder_state = action.get("_ladder_state")
     if isinstance(ladder_state, dict):
         position["ladder_state"] = dict(ladder_state)
+    # v5 regime-engine: regime bij entry vastleggen op de positie en in de
+    # trade-rij, zodat regime-accuratesse later meetbaar is.
+    regime = action.get("_regime")
+    if regime:
+        position["regime"] = str(regime)
     # Les-effectiviteit (v2): welke lessen waren actief bij de entry?
     active_lessons = [
         str(lesson)[:300] for lesson in (action.get("_active_lessons") or [])
@@ -1500,6 +1509,7 @@ def open_position(
             "fee": fee,
             "at": now_iso,
             "reason": str(action.get("rationale", ""))[:300],
+            **({"regime": str(regime)} if regime else {}),
             **({"lessons": active_lessons} if active_lessons else {}),
         },
     )
@@ -1587,7 +1597,32 @@ def apply_actions(
                 close_position(account, coin, prices[coin], now_iso, "close")
             )
         else:
-            action = dict(action)
+            # v5 regime-engine: kill switch ná de algemene validatie, vóór
+            # executie. Drawdown-limiet, long-verbod in FREE FALL,
+            # margeplafonds in NERVOUS/FREE FALL en geen entry zonder
+            # regime-data. Geweigerd = event, nooit een crash.
+            if params.get("regime_engine"):
+                regimes = params.get("regimes") or {}
+                equity_now = account_equity(account, prices)
+                ok2, reason2 = hl_regime.kill_switch_check(
+                    action,
+                    equity_now,
+                    float(account.get("equity_high") or equity_now),
+                    params,
+                    regimes,
+                )
+                if not ok2:
+                    events.append(
+                        {"type": "rejected", "coin": coin,
+                         "action": str(action.get("action", "")),
+                         "reason": reason2}
+                    )
+                    continue
+                info = regimes.get(coin) or {}
+                action = dict(action)
+                action["_regime"] = info.get("regime")
+            else:
+                action = dict(action)
             action["_equity"] = account_equity(account, prices)
             if params.get("exit_engine") == "ladder":
                 # v2: ladder-state meenemen en actieve lessen vastleggen voor
@@ -1677,6 +1712,43 @@ def process_forced_exits(
         ):
             account["positions"][coin]["close_reason"] = "take-profit geraakt"
             events.append(close_position(account, coin, target, now_iso, "target"))
+    return events
+
+
+def regime_exit_positions(
+    account: dict[str, Any],
+    prices: dict[str, float],
+    now_iso: str,
+    regimes: dict[str, dict[str, Any] | None],
+) -> list[dict[str, Any]]:
+    """v5: sluit posities waarvan het regime is doorgeslagen.
+
+    Deterministische exit-regel ("een trade staat zolang het regime klopt"):
+
+    - long in FREE FALL -> direct sluiten (nodsituatie);
+    - short in een CALM-uptrend -> thesis onhoudbaar, sluiten.
+
+    Alleen actief met ``regime_engine``; zonder regime-data blijft de
+    positie gewoon staan (de SL/TP-engine blijft altijd draaien).
+    """
+    events: list[dict[str, Any]] = []
+    for coin in sorted(list(account["positions"])):
+        position = account["positions"].get(coin)
+        price = prices.get(coin)
+        info = regimes.get(coin)
+        if position is None or price is None or not info:
+            continue
+        regime = info.get("regime")
+        if regime == "FREE FALL" and position["side"] == "long":
+            account["positions"][coin]["close_reason"] = (
+                "regime-exit: FREE FALL (long verboden in noodsituatie)"
+            )
+            events.append(close_position(account, coin, price, now_iso, "regime-exit"))
+        elif regime == "CALM" and position["side"] == "short" and info.get("trend") == "up":
+            account["positions"][coin]["close_reason"] = (
+                "regime-exit: CALM-uptrend (short-thesis onhoudbaar)"
+            )
+            events.append(close_position(account, coin, price, now_iso, "regime-exit"))
     return events
 
 
@@ -2218,12 +2290,18 @@ def build_cycle_prompt(
     mentions_block = (
         ", ".join(f"{m['coin']} ({m['count']}x)" for m in coin_mentions) or "geen"
     )
+    regime_block = ""
+    if params.get("regime_engine"):
+        regime_block = (
+            hl_regime.regime_block_for_prompt(params.get("regimes") or {})
+            + "\n\n"
+        )
     return f"""Je bent een crypto trading-agent die een papieren (paper) account beheert op Hyperliquid perpetuals. Beoordeel per cyclus de markt en beslis welke acties het account nu uitvoert. Je stuurt NIETS live: een deterministische engine valideert en simuleert elke actie tegen de risicoregels.
 
 MARKTDATA (Hyperliquid, live):
 {compact_market_for_prompt(rows, candles)}
 
-MARKT-SENTIMENT (Fear & Greed Index):
+{regime_block}MARKT-SENTIMENT (Fear & Greed Index):
 {fg_block}
 
 NIEUWSKOPPEN (laatste ~48 uur, met deterministische sentiment-score):
@@ -2289,6 +2367,20 @@ def render_cycle_report(
             f"| {row['max_leverage'] if row['max_leverage'] is not None else '-'} |"
         )
     lines.append("")
+    if params.get("regime_engine"):
+        lines.append("## Regimes (v5)")
+        lines.append("")
+        lines.append("| Coin | Regime | Trend | Vol | Vol-ratio | 6-bar |")
+        lines.append("|---|---|---|---|---|---|")
+        for coin, info in sorted((params.get("regimes") or {}).items()):
+            if not info:
+                lines.append(f"| {coin} | UNKNOWN | - | - | - | - |")
+                continue
+            lines.append(
+                f"| {coin} | **{info['regime']}** | {info['trend']} "
+                f"| {info['vol_now']}% | {info['vol_ratio']} | {info['return_6b']}% |"
+            )
+        lines.append("")
     if fear_greed:
         lines.append("## Sentiment")
         lines.append("")
