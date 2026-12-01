@@ -222,6 +222,57 @@ def parse_meta_and_ctxs(
     return rows
 
 
+# v5 dynamisch universum: memecoins en rage-tickers worden nooit gekozen,
+# hoe hoog hun volume ook is. Aanvullend via de run-input `dynamic_deny`.
+MEMECOIN_DENYLIST = frozenset({
+    "DOGE", "SHIB", "PEPE", "WIF", "BONK", "FLOKI", "BABYDOGE",
+    "FARTCOIN", "TST", "PNUT", "GOAT", "MOODENG", "CHILLGUY",
+    "TRUMP", "MELANIA", "PEPECOIN", "POPCAT", "MEW", "TURBO",
+})
+
+
+def select_dynamic_coins(
+    payload: list[Any] | None,
+    fixed_universe: list[str],
+    max_extra: int,
+    min_day_volume_usd: float,
+    extra_denied: list[str] | None = None,
+) -> list[str]:
+    """Kies per cyclus extra munten bovenop het vaste universum.
+
+    Deterministisch: alleen coins met voldoende liquiditeit (24u
+    USD-volume >= ``min_day_volume_usd``), nooit het vaste universum,
+    nooit (mogelijke) memecoins en nooit expliciet geweigerde tickers.
+    Rangschikking op hoogste 24u-volume, max ``max_extra`` stuks.
+    Geeft een lege lijst terug als er geen kandidaat door de filters
+    komt: het vaste universum draait dan gewoon alleen.
+    """
+    if not isinstance(payload, list) or len(payload) < 2 or max_extra <= 0:
+        return []
+    meta = payload[0] if isinstance(payload[0], dict) else {}
+    ctxs = payload[1] if isinstance(payload[1], list) else []
+    universe = meta.get("universe") or []
+    fixed = {str(c).upper() for c in fixed_universe}
+    denied = MEMECOIN_DENYLIST | {str(c).upper() for c in (extra_denied or [])}
+    candidates: list[tuple[float, str]] = []
+    for index, entry in enumerate(universe):
+        if not isinstance(entry, dict) or index >= len(ctxs):
+            continue
+        name = str(entry.get("name", "")).upper()
+        if not name or name in fixed or name in denied:
+            continue
+        ctx = ctxs[index] if isinstance(ctxs[index], dict) else {}
+        volume = _to_float(ctx.get("dayNtlVlm"))
+        mark = _to_float(ctx.get("markPx"))
+        if volume is None or mark is None or mark <= 0:
+            continue
+        if volume < float(min_day_volume_usd):
+            continue
+        candidates.append((volume, name))
+    candidates.sort(reverse=True)
+    return [name for _, name in candidates[:max(max_extra, 0)]]
+
+
 def _to_int(value: Any) -> int | None:
     try:
         return int(value)
@@ -2367,6 +2418,13 @@ def render_cycle_report(
             f"| {row['max_leverage'] if row['max_leverage'] is not None else '-'} |"
         )
     lines.append("")
+    if params.get("dynamic_universe"):
+        picked = ", ".join(params.get("dynamic_picks") or []) or "geen (geen kandidaat door de filters)"
+        lines.append(
+            f"**Dynamisch universum deze cyclus:** {picked} "
+            "(gekozen op hoogste 24u USD-volume, memecoins uitgesloten)"
+        )
+        lines.append("")
     if params.get("regime_engine"):
         lines.append("## Regimes (v5)")
         lines.append("")
