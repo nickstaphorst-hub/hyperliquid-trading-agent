@@ -351,5 +351,82 @@ class TestSeedEnPrompt(unittest.TestCase):
         self.assertIn("NERVOUS", report)
 
 
+class TestDynamicUniverse(unittest.TestCase):
+    def payload(self, rows):
+        """rows: [(name, mark, dayNtlVlm)] -> metaAndAssetCtxs-vorm."""
+        return [
+            {"universe": [
+                {"name": name, "maxLeverage": 20} for name, _, _ in rows
+            ]},
+            [
+                {"markPx": str(mark), "prevDayPx": str(mark),
+                 "midPx": str(mark), "funding": "0",
+                 "openInterest": "1000", "dayNtlVlm": str(vlm)}
+                for _, mark, vlm in rows
+            ],
+        ]
+
+    def test_kiest_hoogste_volume(self):
+        payload = self.payload([
+            ("BTC", 60000, 500_000_000), ("ETH", 3000, 300_000_000),
+            ("HYPE", 30, 250_000_000), ("XYZ", 1, 30_000_000),
+        ])
+        picked = hl_analysis.select_dynamic_coins(
+            payload, ["BTC", "ETH"], 1, 20_000_000,
+        )
+        self.assertEqual(picked, ["HYPE"])
+
+    def test_volume_drempel_en_max_extra(self):
+        payload = self.payload([
+            ("BTC", 60000, 500_000_000),
+            ("HYPE", 30, 250_000_000), ("ARB", 1, 19_000_000),
+        ])
+        picked = hl_analysis.select_dynamic_coins(
+            payload, ["BTC"], 1, 20_000_000,
+        )
+        self.assertEqual(picked, ["HYPE"])  # ARB onder de drempel
+
+    def test_memecoins_nooit(self):
+        payload = self.payload([
+            ("BTC", 60000, 500_000_000), ("PEPE", 0.01, 900_000_000),
+        ])
+        picked = hl_analysis.select_dynamic_coins(
+            payload, ["BTC"], 1, 20_000_000,
+        )
+        self.assertEqual(picked, [])
+
+    def test_extra_deny_en_vast_universum(self):
+        payload = self.payload([
+            ("BTC", 60000, 500_000_000), ("HYPE", 30, 250_000_000),
+            ("LINK", 20, 240_000_000),
+        ])
+        picked = hl_analysis.select_dynamic_coins(
+            payload, ["BTC", "HYPE"], 2, 20_000_000, extra_denied=["LINK"],
+        )
+        self.assertEqual(picked, [])  # HYPE vast, LINK geweigerd
+
+    def test_geen_kandidaten_leeg(self):
+        payload = self.payload([("BTC", 60000, 500_000_000)])
+        picked = hl_analysis.select_dynamic_coins(
+            payload, ["BTC"], 1, 20_000_000,
+        )
+        self.assertEqual(picked, [])
+        self.assertEqual(hl_analysis.select_dynamic_coins(None, ["BTC"], 1, 1), [])
+
+    def test_rapport_toont_dynamische_keuze(self):
+        account = fresh_account()
+        prices = {"BTC": 100.0}
+        rows = hl_analysis.build_market_rows(prices, META, {})
+        params = dict(V5_PARAMS)
+        params["dynamic_universe"] = True
+        params["dynamic_picks"] = ["HYPE"]
+        report = hl_analysis.render_cycle_report(
+            NOW, rows, account, prices, params, None, [], None,
+            {"market_view": "-", "rationale": "", "actions": []}, [], "test",
+        )
+        self.assertIn("Dynamisch universum", report)
+        self.assertIn("HYPE", report)
+
+
 if __name__ == "__main__":
     unittest.main()

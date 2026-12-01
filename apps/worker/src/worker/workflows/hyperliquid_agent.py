@@ -140,6 +140,25 @@ class AgentInput(BaseModel):
         default=0.025, ge=0.005, le=0.25,
         description="Max margin_fraction voor nieuwe entries in NERVOUS en FREE FALL (shorts).",
     )
+    # --- v5-knoppen: dynamisch universum (top-liquiditeits-coin bovenop de vaste lijst) ---
+    dynamic_universe: bool = Field(
+        default=False,
+        description=(
+            "v5: kies elke cyclus automatisch extra munten bovenop het vaste "
+            "universum: alleen liquiditeitscoins met 24u USD-volume boven de "
+            "drempel, nooit memecoins of expliciet geweigerde tickers, "
+            "gerangschikt op hoogste 24u-volume."
+        ),
+    )
+    dynamic_max_extra: int = Field(default=1, ge=0, le=2)
+    dynamic_min_day_volume_usd: float = Field(
+        default=20_000_000.0, ge=1_000_000.0, le=10_000_000_000.0,
+        description="Minimale 24u USD-volume (dayNtlVlm) voor een dynamische kandidaat.",
+    )
+    dynamic_deny: list[str] = Field(
+        default_factory=list,
+        description="Extra tickers die nooit dynamisch gekozen worden (naast de memecoin-denylist).",
+    )
     seed: dict | None = Field(
         default=None,
         description=(
@@ -241,6 +260,15 @@ async def fetch_hl_market(coins: list[str], interval: str, candles_limit: int) -
         "meta": meta_payload,
         "candles": candles,
     }
+
+
+@workflows.activity()
+async def fetch_meta_and_ctxs() -> dict | list | None:
+    """Raw metaAndAssetCtxs payload (voor de dynamische universum-keuze)."""
+    import httpx
+
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        return await _hl_post(client, {"type": "metaAndAssetCtxs"})
 
 
 @workflows.activity()
@@ -352,8 +380,9 @@ class HyperliquidTradingAgent:
     async def _run_cycle(self, inp: AgentInput) -> None:
         """One full trading cycle: data -> forced exits -> model -> engine -> report."""
         now = await now_utc()
+        universe = [c.upper() for c in inp.universe]
         params = {
-            "universe": [c.upper() for c in inp.universe],
+            "universe": universe,
             "max_leverage": inp.max_leverage,
             "max_margin_fraction": inp.max_margin_fraction,
             "max_open_positions": inp.max_open_positions,
@@ -371,6 +400,9 @@ class HyperliquidTradingAgent:
             "fee_gain_multiple": inp.fee_gain_multiple,
             "margin_throttle_streak": inp.margin_throttle_streak,
             "regime_engine": inp.regime_engine,
+            "dynamic_universe": inp.dynamic_universe,
+            "dynamic_min_day_volume_usd": inp.dynamic_min_day_volume_usd,
+            "dynamic_deny": inp.dynamic_deny,
             "regime_freefall_return_pct": inp.regime_freefall_return_pct,
             "regime_freefall_vol_multiple": inp.regime_freefall_vol_multiple,
             "regime_nervous_vol_multiple": inp.regime_nervous_vol_multiple,
@@ -380,6 +412,27 @@ class HyperliquidTradingAgent:
         account = self.account
         account["cycles"] += 1
         account["last_cycle_at"] = now
+
+        # v5 dynamisch universum: bovenop het vaste universum worden per
+        # cyclus automatisch liquiditeits-munten gekozen (hoogste 24u
+        # USD-volume boven de drempel, nooit memecoins). Zonder geschikte
+        # kandidaat draait het vaste universum gewoon alleen.
+        dynamic_extra: list[str] = []
+        if inp.dynamic_universe and inp.dynamic_max_extra > 0:
+            meta_raw = await fetch_meta_and_ctxs()
+            dynamic_extra = hl_analysis.select_dynamic_coins(
+                meta_raw,
+                universe,
+                inp.dynamic_max_extra,
+                inp.dynamic_min_day_volume_usd,
+                inp.dynamic_deny,
+            )
+            for coin in dynamic_extra:
+                if coin not in universe:
+                    universe.append(coin)
+            params["universe"] = universe
+        account["dynamic_universe"] = list(dynamic_extra)
+        params["dynamic_picks"] = list(dynamic_extra)
 
         market = await fetch_hl_market(params["universe"], inp.interval, inp.candles_limit)
         mids = hl_analysis.parse_all_mids(market["mids"])
