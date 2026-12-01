@@ -31,7 +31,7 @@ from mistralai.workflows.plugins.mistralai import (
     chat_parse_to_model,
 )
 
-from worker.workflows import hl_analysis
+from worker.workflows import hl_analysis, hl_regime
 
 RISK_PROFILES = ("conservative", "balanced", "aggressive")
 TRADING_MODES = ("paper",)  # live is deliberately not supported (yet)
@@ -107,6 +107,39 @@ class AgentInput(BaseModel):
     min_rr: float = Field(default=1.2, ge=0.0, le=10.0)
     fee_gain_multiple: float = Field(default=3.0, ge=1.0, le=50.0)
     margin_throttle_streak: int = Field(default=3, ge=1, le=20)
+    # --- v5-knoppen (regime-engine; defaults uit = v1/v2-gedrag ongewijzigd) ---
+    regime_engine: bool = Field(
+        default=False,
+        description=(
+            "v5: classificeert per coin elke cyclus het regime (CALM / "
+            "RANGING / NERVOUS / FREE FALL), stuurt het playbook mee aan "
+            "het model, sluit posities waarvan het regime omslaat "
+            "(regime-exit) en draait een kill switch vóór elke open: "
+            "drawdown-limiet vanaf de equity-top, long-verbod in FREE "
+            "FALL, margeplafonds in NERVOUS/FREE FALL, geen entry zonder "
+            "regime-data."
+        ),
+    )
+    regime_freefall_return_pct: float = Field(
+        default=-3.0, ge=-50.0, le=0.0,
+        description="6-bar rendement (in %) waaronder + vol-surge = FREE FALL.",
+    )
+    regime_freefall_vol_multiple: float = Field(
+        default=1.5, ge=1.0, le=10.0,
+        description="Vol-ratio (nu vs. baseline) die bij een scherpe daling FREE FALL markeert.",
+    )
+    regime_nervous_vol_multiple: float = Field(
+        default=1.8, ge=1.1, le=10.0,
+        description="Vol-ratio waarboven het regime NERVOUS is.",
+    )
+    regime_kill_dd_pct: float = Field(
+        default=10.0, ge=2.0, le=50.0,
+        description="Kill switch: drawdown-percentage vanaf de equity-top dat nieuwe entries blokkeert.",
+    )
+    regime_nervous_margin_cap: float = Field(
+        default=0.025, ge=0.005, le=0.25,
+        description="Max margin_fraction voor nieuwe entries in NERVOUS en FREE FALL (shorts).",
+    )
     seed: dict | None = Field(
         default=None,
         description=(
@@ -337,6 +370,12 @@ class HyperliquidTradingAgent:
             "min_rr": inp.min_rr,
             "fee_gain_multiple": inp.fee_gain_multiple,
             "margin_throttle_streak": inp.margin_throttle_streak,
+            "regime_engine": inp.regime_engine,
+            "regime_freefall_return_pct": inp.regime_freefall_return_pct,
+            "regime_freefall_vol_multiple": inp.regime_freefall_vol_multiple,
+            "regime_nervous_vol_multiple": inp.regime_nervous_vol_multiple,
+            "regime_kill_dd_pct": inp.regime_kill_dd_pct,
+            "regime_nervous_margin_cap": inp.regime_nervous_margin_cap,
         }
         account = self.account
         account["cycles"] += 1
@@ -363,6 +402,20 @@ class HyperliquidTradingAgent:
         # trail-updates, ladder-stops) vóórdat het model iets voorstelt.
         # In v1-modus (exit_engine="model") gebeurt hier niets.
         forced_events += hl_analysis.ladder_manage_exits(account, prices, now, params)
+
+        # 2c. v5: regime-exits. Elke coin is per cyclus geclassificeerd in
+        # CALM / RANGING / NERVOUS / FREE FALL; posities waarvan het regime
+        # is doorgeslagen (longs in FREE FALL, shorts in een CALM-uptrend)
+        # sluit de engine vóór het model. In v1/v2-modus gebeurt hier niets.
+        regimes = None
+        if inp.regime_engine:
+            regimes = hl_regime.classify_all(
+                candles, hl_regime.regime_cfg_from_params(params)
+            )
+            params["regimes"] = regimes
+            forced_events += hl_analysis.regime_exit_positions(
+                account, prices, now, regimes
+            )
 
         # 3. Market context: sentiment and news.
         fear_greed_raw = await fetch_fear_greed()
