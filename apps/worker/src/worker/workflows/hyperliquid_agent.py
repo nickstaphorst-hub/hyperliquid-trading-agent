@@ -31,7 +31,7 @@ from mistralai.workflows.plugins.mistralai import (
     chat_parse_to_model,
 )
 
-from worker.workflows import hl_analysis, hl_regime
+from worker.workflows import hl_analysis, hl_ev_gate, hl_regime
 
 RISK_PROFILES = ("conservative", "balanced", "aggressive")
 TRADING_MODES = ("paper",)  # live is deliberately not supported (yet)
@@ -158,6 +158,43 @@ class AgentInput(BaseModel):
     dynamic_deny: list[str] = Field(
         default_factory=list,
         description="Extra tickers die nooit dynamisch gekozen worden (naast de memecoin-denylist).",
+    )
+    # --- v5-knoppen: EV-gate (verwachtingswaarde-poort, probability-analyse) ---
+    ev_gate: bool = Field(
+        default=False,
+        description=(
+            "v5: verwachtingswaarde-poort vóór elke open. De engine schat "
+            "empirisch (walk-forward over de candle-historie, optioneel "
+            "alleen bars in hetzelfde regime) hoe vaak de prijs bij deze "
+            "trade-geometrie vóór het SL eerst het TP raakt, en weigert in "
+            "enforce-modus opens met EV onder de drempel. In shadow-modus "
+            "wordt alleen gemeten: het journaal koppelt het verdict aan de "
+            "echte uitkomst, zodat forceren pas na bewijs wordt aangezet."
+        ),
+    )
+    ev_gate_mode: str = Field(
+        default="shadow",
+        description=(
+            "'shadow' (alleen meten, nooit blokkeren; het model ziet de "
+            "EV-data niet) of 'enforce' (opens met EV onder de drempel "
+            "worden geweigerd; te weinig historische samples = doorgelaten)."
+        ),
+    )
+    ev_min_ev_r: float = Field(
+        default=0.2, ge=0.0, le=10.0,
+        description="Minimale verwachtingswaarde in R (EV = winkans x R:R - (1 - winkans)) voor een open.",
+    )
+    ev_min_samples: int = Field(
+        default=30, ge=5, le=500,
+        description="Minimaal aantal opgeloste historische simulaties (TP- of SL-geraakt) vóór er een EV-verdict is.",
+    )
+    ev_horizon_bars: int = Field(
+        default=96, ge=10, le=500,
+        description="Hoeveel bars vooruit elke historische simulatie loopt (96 x 15m = 24 uur).",
+    )
+    ev_same_regime_only: bool = Field(
+        default=True,
+        description="Alleen historische bars in hetzelfde regime meetellen voor de winkans (aanbevolen; uit = alle bars).",
     )
     seed: dict | None = Field(
         default=None,
@@ -408,6 +445,12 @@ class HyperliquidTradingAgent:
             "regime_nervous_vol_multiple": inp.regime_nervous_vol_multiple,
             "regime_kill_dd_pct": inp.regime_kill_dd_pct,
             "regime_nervous_margin_cap": inp.regime_nervous_margin_cap,
+            "ev_gate": inp.ev_gate,
+            "ev_gate_mode": inp.ev_gate_mode,
+            "ev_min_ev_r": inp.ev_min_ev_r,
+            "ev_min_samples": inp.ev_min_samples,
+            "ev_horizon_bars": inp.ev_horizon_bars,
+            "ev_same_regime_only": inp.ev_same_regime_only,
         }
         account = self.account
         account["cycles"] += 1
@@ -441,6 +484,10 @@ class HyperliquidTradingAgent:
             coin: hl_analysis.parse_candles(rows)
             for coin, rows in market["candles"].items()
         }
+        # v5 EV-gate: de gate leest de candle-historie per coin (walk-forward
+        # kans-schatting). Alleen in de params hangen als de gate aan staat.
+        if inp.ev_gate:
+            params["candles"] = candles
         prices = {coin: mids[coin] for coin in params["universe"] if coin in mids}
         if not prices:
             raise RuntimeError("Geen bruikbare Hyperliquid-mids voor het universum.")
@@ -621,6 +668,11 @@ class HyperliquidTradingAgent:
         if input.exit_engine not in EXIT_ENGINES:
             raise ValueError(
                 f"exit_engine moet een van {EXIT_ENGINES} zijn, got: {input.exit_engine}"
+            )
+        if input.ev_gate and input.ev_gate_mode not in hl_ev_gate.EV_GATE_MODES:
+            raise ValueError(
+                f"ev_gate_mode moet een van {hl_ev_gate.EV_GATE_MODES} zijn, "
+                f"got: {input.ev_gate_mode}"
             )
 
         now = await now_utc()

@@ -26,7 +26,7 @@ from email.utils import parsedate_to_datetime
 from typing import Any
 from xml.etree import ElementTree as ET
 
-from worker.workflows import hl_regime
+from worker.workflows import hl_ev_gate, hl_regime
 
 # -------------------------------------------------------------------------- 
 # Constants
@@ -1063,6 +1063,9 @@ def seed_from_account(account: dict[str, Any]) -> dict[str, Any]:
         "trades": [dict(t) for t in (account.get("trades") or [])],
         "shadow_journal": [dict(j) for j in (state.get("journal") or [])],
         "shadow_log": [dict(e) for e in (state.get("log") or [])[-SHADOW_B_MAX_LOG:]],
+        "ev_journal": [
+            dict(j) for j in ((account.get("ev_gate") or {}).get("journal") or [])
+        ],
     }
 
 
@@ -1096,6 +1099,11 @@ def account_from_seed(
         journal = []
     if not isinstance(journal, list):
         raise ValueError("seed['shadow_journal'] moet een lijst zijn")
+    ev_journal = seed.get("ev_journal", [])
+    if ev_journal is None:
+        ev_journal = []
+    if not isinstance(ev_journal, list):
+        raise ValueError("seed['ev_journal'] moet een lijst zijn")
 
     account = new_account(
         _seed_float(seed.get("start_balance", start_balance_usd), "seed.start_balance", minimum=0.0),
@@ -1135,6 +1143,13 @@ def account_from_seed(
     shadow_log = seed.get("shadow_log") or []
     if isinstance(shadow_log, list) and shadow_log:
         account["shadow_b"]["log"] = [dict(e) for e in shadow_log]
+    # v5 EV-gate: optioneel journaal (verdict vs. echte uitkomst per trade).
+    # Oudere seeds zonder ev_journal starten gewoon met een lege gate-state.
+    hl_ev_gate.ev_gate_ensure(account)
+    if ev_journal:
+        account["ev_gate"]["journal"] = [
+            _seed_ev_entry(raw, i) for i, raw in enumerate(ev_journal)
+        ]
     return account
 
 
@@ -1257,6 +1272,46 @@ def _seed_shadow_entry(raw: Any, index: int) -> dict[str, Any]:
         "comparison": str(raw.get("comparison") or "onbekend"),
     }
     return entry
+
+
+def _seed_ev_entry(raw: Any, index: int) -> dict[str, Any]:
+    """Valideer en normaliseer één EV-gate-journaal-entry uit een seed."""
+    where = f"seed['ev_journal'][{index}]"
+    if not isinstance(raw, dict):
+        raise ValueError(f"{where} moet een object zijn")
+    coin = str(raw.get("coin") or "").upper().strip()
+    if not coin:
+        raise ValueError(f"{where}: 'coin' ontbreekt")
+    side = str(raw.get("side") or "").lower()
+    if side not in ("long", "short"):
+        raise ValueError(f"{where}: 'side' moet 'long' of 'short' zijn, got: {side!r}")
+    verdict = str(raw.get("verdict") or "").lower().strip()
+    if verdict not in ("pass", "block", "geen-data"):
+        raise ValueError(
+            f"{where}: 'verdict' moet 'pass', 'block' of 'geen-data' zijn, got: {verdict!r}"
+        )
+    opened_at = _seed_iso(raw.get("opened_at"), f"{where}.opened_at")
+    closed_at = _seed_iso(raw.get("closed_at"), f"{where}.closed_at")
+    win_chance = raw.get("win_chance")
+    if win_chance is not None and not (0.0 <= _seed_float(win_chance, f"{where}.win_chance") <= 1.0):
+        raise ValueError(f"{where}.win_chance moet tussen 0 en 1 liggen")
+    return {
+        "coin": coin,
+        "side": side,
+        "opened_at": opened_at,
+        "closed_at": closed_at,
+        "reason": str(raw.get("reason") or "")[:300],
+        "verdict": verdict,
+        "would_pass": bool(raw.get("would_pass", verdict != "block")),
+        "win_chance": _opt_seed_float(win_chance, f"{where}.win_chance"),
+        "ev_r": _opt_seed_float(raw.get("ev_r"), f"{where}.ev_r"),
+        "rr": _opt_seed_float(raw.get("rr"), f"{where}.rr"),
+        "samples": int(
+            _seed_float(raw.get("samples", 0), f"{where}.samples", minimum=0.0)
+        ),
+        "regime": (str(raw["regime"])[:40] if raw.get("regime") else None),
+        "real_r": _opt_seed_float(raw.get("real_r"), f"{where}.real_r"),
+    }
 
 
 def _opt_seed_float(value: Any, field: str) -> float | None:
@@ -1565,6 +1620,11 @@ def open_position(
         },
     )
     shadow_b_on_open(account, position, now_iso)
+    # v5 EV-gate: verdict van de gate meenemen op de tracker, zodat de
+    # uitkomst van de trade er later tegenaan gelegd kan worden.
+    ev_verdict = action.get("_ev")
+    if isinstance(ev_verdict, dict):
+        hl_ev_gate.ev_gate_on_open(account, position, ev_verdict, now_iso)
     return {"type": "open", "coin": coin, "side": side, "price": price,
             "size": size, "leverage": leverage, "margin": margin, "fee": fee}
 
@@ -1608,6 +1668,8 @@ def close_position(
         },
     )
     shadow_b_on_close(account, coin, price, now_iso, reason)
+    # v5 EV-gate: journaal-entry met verdict vs. echte uitkomst (real R).
+    hl_ev_gate.ev_gate_on_close(account, position, price, now_iso, reason)
     return {"type": "close", "coin": coin, "price": price, "pnl": pnl,
             "fee": fee, "reason": reason}
 
@@ -1674,6 +1736,39 @@ def apply_actions(
                 action["_regime"] = info.get("regime")
             else:
                 action = dict(action)
+            # v5 EV-gate (verwachtingswaarde-poort): ná de algemene
+            # validatie en de regime-kill-switch, vóór executie. In
+            # shadow-modus alleen meten (event + verdict op de actie),
+            # in enforce-modus opens met EV onder de drempel weigeren.
+            # Te weinig historische samples = doorgelaten: de gate
+            # blokkeert nooit op onbekendheid, alleen op gemeten EV.
+            if params.get("ev_gate"):
+                ev_verdict = hl_ev_gate.gate_evaluate(
+                    action,
+                    prices.get(coin),
+                    (params.get("candles") or {}).get(coin),
+                    params,
+                    params.get("regimes") or {},
+                )
+                if ev_verdict["verdict"] == "block" and params.get(
+                    "ev_gate_mode", "shadow"
+                ) == "enforce":
+                    events.append(
+                        {"type": "rejected", "coin": coin,
+                         "action": str(action.get("action", "")),
+                         "reason": ev_verdict["reason"]}
+                    )
+                    continue
+                if ev_verdict["verdict"] == "block":
+                    events.append(
+                        {"type": "ev-shadow", "coin": coin,
+                         "side": str(action.get("direction", "")),
+                         "verdict": "block-als-enforce",
+                         "win_chance": ev_verdict["win_chance"],
+                         "ev_r": ev_verdict["ev_r"],
+                         "samples": ev_verdict["samples"]}
+                    )
+                action["_ev"] = ev_verdict
             action["_equity"] = account_equity(account, prices)
             if params.get("exit_engine") == "ladder":
                 # v2: ladder-state meenemen en actieve lessen vastleggen voor
@@ -2267,6 +2362,17 @@ def events_block(events: list[dict[str, Any]]) -> str:
             )
         elif kind == "skipped":
             lines.append(f"- OVERGESLAGEN {event.get('coin')}: {event.get('reason')}")
+        elif kind == "ev-shadow":
+            wc = event.get("win_chance")
+            wc_txt = f"{wc * 100:.0f}%" if isinstance(wc, (int, float)) else "-"
+            ev = event.get("ev_r")
+            ev_txt = f"{ev:+.2f}R" if isinstance(ev, (int, float)) else "-"
+            lines.append(
+                f"- EV-SHADOW {event.get('coin')} {event.get('side')}: zou in "
+                f"enforce geblokkeerd zijn (winkans {wc_txt}, EV {ev_txt}, "
+                f"{event.get('samples', 0)} samples) - shadow-modus laat de "
+                "trade door voor de meting"
+            )
         else:
             lines.append(f"- {event}")
     return "\n".join(lines)
@@ -2498,6 +2604,9 @@ def render_cycle_report(
         lines.append("")
     lines.extend(shadow_b_report_lines(account, prices))
     lines.extend(ladder_report_lines(account, prices))
+    if params.get("ev_gate"):
+        lines.extend(hl_ev_gate.ev_gate_report_lines(account, params))
+        lines.append("")
     lines.append("## Beslissingen")
     lines.append("")
     lines.append(f"**Marktbeeld:** {decision.get('market_view', '-')}")
